@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Protocol
 
 import anyio
@@ -15,6 +16,7 @@ class ThreadJob:
     user_msg_id: int
     text: str
     resume_token: ResumeToken
+    workdir: "Path | None"
 
 
 RunJob = Callable[[ThreadJob], Awaitable[None]]
@@ -66,6 +68,7 @@ class ThreadScheduler:
         user_msg_id: int,
         text: str,
         resume_token: ResumeToken,
+        workdir: Path | None,
     ) -> None:
         await self.enqueue(
             ThreadJob(
@@ -73,6 +76,7 @@ class ThreadScheduler:
                 user_msg_id=user_msg_id,
                 text=text,
                 resume_token=resume_token,
+                workdir=workdir,
             )
         )
 

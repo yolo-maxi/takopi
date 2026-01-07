@@ -7,6 +7,7 @@ import re
 import subprocess
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol, cast
 from weakref import WeakValueDictionary
 
@@ -92,22 +93,24 @@ class BaseRunner(SessionLockMixin):
     engine: EngineId
 
     def run(
-        self, prompt: str, resume: ResumeToken | None
+        self, prompt: str, resume: ResumeToken | None, *, workdir: Path | None = None
     ) -> AsyncIterator[TakopiEvent]:
-        return self.run_locked(prompt, resume)
+        return self.run_locked(prompt, resume, workdir=workdir)
 
     async def run_locked(
-        self, prompt: str, resume: ResumeToken | None
+        self, prompt: str, resume: ResumeToken | None, *, workdir: Path | None = None
     ) -> AsyncIterator[TakopiEvent]:
         if resume is not None:
-            async for evt in self.run_with_resume_lock(prompt, resume, self.run_impl):
+            async for evt in self.run_with_resume_lock(
+                prompt, resume, lambda p, r: self.run_impl(p, r, workdir=workdir)
+            ):
                 yield evt
             return
 
         lock: anyio.Lock | None = None
         acquired = False
         try:
-            async for evt in self.run_impl(prompt, None):
+            async for evt in self.run_impl(prompt, None, workdir=workdir):
                 if lock is None and isinstance(evt, StartedEvent):
                     lock = self.lock_for(evt.resume)
                     await lock.acquire()
@@ -340,7 +343,7 @@ class JsonlSubprocessRunner(BaseRunner):
         return found_session, False
 
     async def run_impl(
-        self, prompt: str, resume: ResumeToken | None
+        self, prompt: str, resume: ResumeToken | None, *, workdir: Path | None = None
     ) -> AsyncIterator[TakopiEvent]:
         state = self.new_state(prompt, resume)
         self.start_run(prompt, resume, state=state)
@@ -364,6 +367,7 @@ class JsonlSubprocessRunner(BaseRunner):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
+            cwd=str(workdir) if workdir is not None else None,
         ) as proc:
             if proc.stdout is None or proc.stderr is None:
                 raise RuntimeError(self.pipes_error_message())
@@ -605,4 +609,6 @@ class Runner(Protocol):
         self,
         prompt: str,
         resume: ResumeToken | None,
+        *,
+        workdir: Path | None = None,
     ) -> AsyncIterator[TakopiEvent]: ...

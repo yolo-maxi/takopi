@@ -24,6 +24,7 @@ from .telegram.bridge import (
 from .telegram.client import TelegramClient
 from .telegram.config import load_telegram_config
 from .telegram.onboarding import SetupResult, check_setup, interactive_setup
+from .telegram.topics import load_topic_map
 from .router import AutoRouter, RunnerEntry
 from .runner_bridge import ExecBridgeConfig
 
@@ -193,6 +194,9 @@ def _parse_bridge_config(
     chat_id: int,
 ) -> TelegramBridgeConfig:
     startup_pwd = os.getcwd()
+    topic_map_path = Path.home() / ".takopi" / "topics.json"
+    topic_map = load_topic_map(topic_map_path)
+    repo_root = Path.home()
 
     backends = list_backends()
     default_engine = _resolve_default_engine(
@@ -234,6 +238,9 @@ def _parse_bridge_config(
         chat_id=chat_id,
         startup_msg=startup_msg,
         exec_cfg=exec_cfg,
+        topic_map=topic_map,
+        topic_map_path=topic_map_path,
+        repo_root=repo_root,
     )
 
 

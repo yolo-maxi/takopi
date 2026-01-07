@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import anyio
 import pytest
 
@@ -171,7 +173,13 @@ class _FakeBot:
 
 
 def _make_cfg(
-    transport: _FakeTransport, runner: ScriptRunner | None = None
+    transport: _FakeTransport,
+    runner: ScriptRunner | None = None,
+    *,
+    bot: _FakeBot | None = None,
+    topic_map: dict[str, object] | None = None,
+    topic_map_path: Path | None = None,
+    repo_root: Path | None = None,
 ) -> TelegramBridgeConfig:
     if runner is None:
         runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
@@ -181,11 +189,14 @@ def _make_cfg(
         final_notify=True,
     )
     return TelegramBridgeConfig(
-        bot=_FakeBot(),
+        bot=bot or _FakeBot(),
         router=_make_router(runner),
         chat_id=123,
         startup_msg="",
         exec_cfg=exec_cfg,
+        topic_map=topic_map or {},
+        topic_map_path=topic_map_path or Path("/tmp/takopi-topics.json"),
+        repo_root=repo_root or Path.cwd(),
     )
 
 
@@ -453,7 +464,11 @@ async def test_send_with_resume_waits_for_token() -> None:
     sent: list[tuple[int, int, str, ResumeToken | None]] = []
 
     async def enqueue(
-        chat_id: int, user_msg_id: int, text: str, resume: ResumeToken
+        chat_id: int,
+        user_msg_id: int,
+        text: str,
+        resume: ResumeToken,
+        workdir: Path | None,
     ) -> None:
         sent.append((chat_id, user_msg_id, text, resume))
 
@@ -473,6 +488,7 @@ async def test_send_with_resume_waits_for_token() -> None:
             123,
             10,
             "hello",
+            None,
         )
 
     assert sent == [
@@ -502,6 +518,7 @@ async def test_send_with_resume_reports_when_missing() -> None:
         123,
         10,
         "hello",
+        None,
     )
 
     assert sent == []
@@ -524,17 +541,11 @@ async def test_run_main_loop_routes_reply_to_running_resume() -> None:
         engine=CODEX_ENGINE,
         resume_value=resume_value,
     )
-    exec_cfg = ExecBridgeConfig(
-        transport=transport,
-        presenter=MarkdownPresenter(),
-        final_notify=True,
-    )
-    cfg = TelegramBridgeConfig(
+    cfg = _make_cfg(
+        transport,
+        runner,
         bot=bot,
-        router=_make_router(runner),
-        chat_id=123,
-        startup_msg="",
-        exec_cfg=exec_cfg,
+        topic_map_path=Path("/tmp/takopi-topics-loop.json"),
     )
 
     async def poller(_cfg: TelegramBridgeConfig):

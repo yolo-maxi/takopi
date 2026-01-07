@@ -4,6 +4,7 @@ import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TypeAlias
 
 import anyio
@@ -82,9 +83,14 @@ class MockRunner(SessionLockMixin, ResumeTokenMixin, Runner):
         )
 
     async def run(
-        self, prompt: str, resume: ResumeToken | None
+        self,
+        prompt: str,
+        resume: ResumeToken | None,
+        *,
+        workdir: Path | None = None,
     ) -> AsyncIterator[TakopiEvent]:
         _ = prompt
+        _ = workdir
         token_value = None
         if resume is not None:
             if resume.engine != self.engine:
@@ -155,10 +161,15 @@ class ScriptRunner(MockRunner):
         self._advance(now)
 
     async def run(
-        self, prompt: str, resume: ResumeToken | None
+        self,
+        prompt: str,
+        resume: ResumeToken | None,
+        *,
+        workdir: Path | None = None,
     ) -> AsyncIterator[TakopiEvent]:
         self.calls.append((prompt, resume))
         _ = prompt
+        _ = workdir
         token_value = None
         if resume is not None:
             if resume.engine != self.engine:

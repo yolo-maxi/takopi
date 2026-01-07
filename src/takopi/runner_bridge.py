@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import anyio
 
@@ -275,6 +276,7 @@ async def run_runner_with_cancel(
     *,
     prompt: str,
     resume_token: ResumeToken | None,
+    workdir: Path | None,
     edits: ProgressEdits,
     running_task: RunningTask | None,
     on_thread_known: Callable[[ResumeToken, anyio.Event], Awaitable[None]] | None,
@@ -284,7 +286,7 @@ async def run_runner_with_cancel(
 
         async def run_runner() -> None:
             try:
-                async for evt in runner.run(prompt, resume_token):
+                async for evt in runner.run(prompt, resume_token, workdir=workdir):
                     _log_runner_event(evt)
                     if isinstance(evt, StartedEvent):
                         outcome.resume = evt.resume
@@ -361,14 +363,15 @@ async def send_result_message(
 async def handle_message(
     cfg: ExecBridgeConfig,
     *,
-    runner: Runner,
-    incoming: IncomingMessage,
-    resume_token: ResumeToken | None,
-    strip_resume_line: Callable[[str], bool] | None = None,
-    running_tasks: RunningTasks | None = None,
-    on_thread_known: Callable[[ResumeToken, anyio.Event], Awaitable[None]]
-    | None = None,
-    clock: Callable[[], float] = time.monotonic,
+        runner: Runner,
+        incoming: IncomingMessage,
+        resume_token: ResumeToken | None,
+        workdir: Path | None,
+        strip_resume_line: Callable[[str], bool] | None = None,
+        running_tasks: RunningTasks | None = None,
+        on_thread_known: Callable[[ResumeToken, anyio.Event], Awaitable[None]]
+        | None = None,
+        clock: Callable[[], float] = time.monotonic,
 ) -> None:
     logger.info(
         "handle.incoming",
@@ -376,6 +379,7 @@ async def handle_message(
         user_msg_id=incoming.message_id,
         resume=resume_token.value if resume_token else None,
         text=incoming.text,
+        workdir=str(workdir) if workdir else None,
     )
     started_at = clock()
     is_resume_line = runner.is_resume_line
@@ -438,6 +442,7 @@ async def handle_message(
                 runner,
                 prompt=runner_text,
                 resume_token=resume_token,
+                workdir=workdir,
                 edits=edits,
                 running_task=running_task,
                 on_thread_known=on_thread_known,

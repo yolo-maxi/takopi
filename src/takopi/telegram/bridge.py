@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import anyio
@@ -23,6 +24,7 @@ from ..scheduler import ThreadJob, ThreadScheduler
 from ..transport import MessageRef, RenderedMessage, SendOptions, Transport
 from .client import BotClient
 from .render import prepare_telegram
+from .topics import TopicRoute, save_topic_map, topic_key
 
 logger = get_logger(__name__)
 
@@ -232,6 +234,9 @@ class TelegramBridgeConfig:
     chat_id: int
     startup_msg: str
     exec_cfg: ExecBridgeConfig
+    topic_map: dict[str, TopicRoute]
+    topic_map_path: Path
+    repo_root: Path
 
 
 async def _send_plain(
@@ -378,11 +383,12 @@ async def _wait_for_resume(running_task: RunningTask) -> ResumeToken | None:
 
 async def _send_with_resume(
     cfg: TelegramBridgeConfig,
-    enqueue: Callable[[int, int, str, ResumeToken], Awaitable[None]],
+    enqueue: Callable[[int, int, str, ResumeToken, Path | None], Awaitable[None]],
     running_task: RunningTask,
     chat_id: int,
     user_msg_id: int,
     text: str,
+    workdir: Path | None,
 ) -> None:
     resume = await _wait_for_resume(running_task)
     if resume is None:
@@ -394,7 +400,7 @@ async def _send_with_resume(
             notify=False,
         )
         return
-    await enqueue(chat_id, user_msg_id, text, resume)
+    await enqueue(chat_id, user_msg_id, text, resume, workdir)
 
 
 async def _send_runner_unavailable(
@@ -423,6 +429,128 @@ async def _send_runner_unavailable(
     )
 
 
+def _command_name_and_args(text: str) -> tuple[str, str] | None:
+    stripped = text.strip()
+    if not stripped.startswith("/"):
+        return None
+    parts = stripped.split(maxsplit=1)
+    cmd = parts[0][1:]
+    if "@" in cmd:
+        cmd = cmd.split("@", 1)[0]
+    return cmd.lower(), parts[1] if len(parts) > 1 else ""
+
+
+def _resolve_topic_route(
+    cfg: TelegramBridgeConfig, chat_id: int, topic_id: int | None
+) -> TopicRoute | None:
+    key = topic_key(chat_id, topic_id)
+    return cfg.topic_map.get(key) or cfg.topic_map.get(str(chat_id))
+
+
+def _validate_repo_path(cfg: TelegramBridgeConfig, path: Path) -> str | None:
+    try:
+        resolved = path.resolve()
+    except Exception:
+        return "failed to resolve the provided path."
+    if not resolved.is_relative_to(cfg.repo_root):
+        return f"path must be under {cfg.repo_root}"
+    if not resolved.exists():
+        return f"{resolved} does not exist."
+    if not resolved.is_dir():
+        return f"{resolved} is not a directory."
+    if not (resolved / ".git").exists():
+        return f"{resolved} is not a git repository (missing .git)."
+    return None
+
+
+async def _handle_topic_command(
+    cfg: TelegramBridgeConfig,
+    chat_id: int,
+    user_msg_id: int,
+    topic_id: int | None,
+    cmd: str,
+    args: str,
+) -> None:
+    key = topic_key(chat_id, topic_id)
+
+    if cmd == "setrepo":
+        arg = args.strip()
+        if not arg:
+            await _send_plain(
+                cfg.exec_cfg.transport,
+                chat_id=chat_id,
+                user_msg_id=user_msg_id,
+                text="usage: /setrepo <repo-name>\n(repos are assumed to live under your home, e.g. /home/xiko/<name>)",
+                notify=False,
+            )
+            return
+        candidate = Path(arg)
+        if not candidate.is_absolute():
+            candidate = cfg.repo_root / candidate
+        error = _validate_repo_path(cfg, candidate)
+        if error:
+            await _send_plain(
+                cfg.exec_cfg.transport,
+                chat_id=chat_id,
+                user_msg_id=user_msg_id,
+                text=f"cannot bind repo: {error}",
+                notify=False,
+            )
+            return
+        cfg.topic_map[key] = TopicRoute(path=candidate.resolve())
+        save_topic_map(cfg.topic_map_path, cfg.topic_map)
+        suffix = f"topic {topic_id}" if topic_id is not None else "chat"
+        await _send_plain(
+            cfg.exec_cfg.transport,
+            chat_id=chat_id,
+            user_msg_id=user_msg_id,
+            text=f"bound {suffix} to {cfg.topic_map[key].path}",
+            notify=False,
+        )
+        return
+
+    if cmd == "clearrepo":
+        if cfg.topic_map.pop(key, None) is None:
+            await _send_plain(
+                cfg.exec_cfg.transport,
+                chat_id=chat_id,
+                user_msg_id=user_msg_id,
+                text="no repo binding for this topic.",
+                notify=False,
+            )
+            return
+        save_topic_map(cfg.topic_map_path, cfg.topic_map)
+        await _send_plain(
+            cfg.exec_cfg.transport,
+            chat_id=chat_id,
+            user_msg_id=user_msg_id,
+            text="cleared repo binding for this topic.",
+            notify=False,
+        )
+        return
+
+    if cmd == "topicrepo":
+        route = _resolve_topic_route(cfg, chat_id, topic_id)
+        if route is None:
+            await _send_plain(
+                cfg.exec_cfg.transport,
+                chat_id=chat_id,
+                user_msg_id=user_msg_id,
+                text="no repo bound for this topic.",
+                notify=False,
+            )
+            return
+        origin = "topic" if topic_id is not None else "chat"
+        await _send_plain(
+            cfg.exec_cfg.transport,
+            chat_id=chat_id,
+            user_msg_id=user_msg_id,
+            text=f"{origin} repo: {route.path}",
+            notify=False,
+        )
+        return
+
+
 async def run_main_loop(
     cfg: TelegramBridgeConfig,
     poller: Callable[
@@ -444,6 +572,7 @@ async def run_main_loop(
                 on_thread_known: Callable[[ResumeToken, anyio.Event], Awaitable[None]]
                 | None = None,
                 engine_override: EngineId | None = None,
+                workdir: Path | None = None,
             ) -> None:
                 try:
                     try:
@@ -476,6 +605,7 @@ async def run_main_loop(
                         user_msg_id=user_msg_id,
                         engine=entry.runner.engine,
                         resume=resume_token.value if resume_token else None,
+                        cwd=str(workdir) if workdir else None,
                     )
                     incoming = IncomingMessage(
                         channel_id=chat_id,
@@ -488,6 +618,7 @@ async def run_main_loop(
                         runner=entry.runner,
                         incoming=incoming,
                         resume_token=resume_token,
+                        workdir=workdir,
                         strip_resume_line=cfg.router.is_resume_line,
                         running_tasks=running_tasks,
                         on_thread_known=on_thread_known,
@@ -508,6 +639,9 @@ async def run_main_loop(
                     job.text,
                     job.resume_token,
                     None,
+                    None,
+                    None,
+                    job.workdir,
                 )
 
             scheduler = ThreadScheduler(task_group=tg, run_job=run_thread_job)
@@ -516,12 +650,27 @@ async def run_main_loop(
                 text = msg["text"]
                 user_msg_id = msg["message_id"]
                 chat_id = msg["chat"]["id"]
+                topic_id = msg.get("message_thread_id")
                 reply_ref = None
                 reply_msg = msg.get("reply_to_message")
                 if reply_msg:
                     reply_id = reply_msg.get("message_id")
                     if reply_id is not None:
                         reply_ref = MessageRef(channel_id=chat_id, message_id=reply_id)
+
+                cmd_parts = _command_name_and_args(text)
+                if cmd_parts is not None:
+                    cmd_name, cmd_args = cmd_parts
+                    if cmd_name in {"setrepo", "clearrepo", "topicrepo"}:
+                        await _handle_topic_command(
+                            cfg,
+                            chat_id,
+                            user_msg_id,
+                            topic_id,
+                            cmd_name,
+                            cmd_args,
+                        )
+                        continue
 
                 if _is_cancel_command(text):
                     tg.start_soon(_handle_cancel, cfg, msg, running_tasks)
@@ -534,6 +683,21 @@ async def run_main_loop(
                 r = msg.get("reply_to_message") or {}
                 resume_token = cfg.router.resolve_resume(text, r.get("text"))
                 reply_id = r.get("message_id")
+
+                route = _resolve_topic_route(cfg, chat_id, topic_id)
+                workdir: Path | None = route.path if route else None
+                if workdir is not None:
+                    error = _validate_repo_path(cfg, workdir)
+                    if error:
+                        await _send_plain(
+                            cfg.exec_cfg.transport,
+                            chat_id=chat_id,
+                            user_msg_id=user_msg_id,
+                            text=f"repo binding invalid: {error}",
+                            notify=False,
+                        )
+                        continue
+
                 if resume_token is None and reply_id is not None:
                     running_task = running_tasks.get(
                         MessageRef(channel_id=chat_id, message_id=reply_id)
@@ -547,10 +711,14 @@ async def run_main_loop(
                             chat_id,
                             user_msg_id,
                             text,
+                            workdir,
                         )
                         continue
 
                 if resume_token is None:
+                    route_engine = route.engine if route is not None else None
+                    if engine_override is None and route_engine is not None:
+                        engine_override = route_engine
                     tg.start_soon(
                         run_job,
                         chat_id,
@@ -560,10 +728,11 @@ async def run_main_loop(
                         reply_ref,
                         scheduler.note_thread_known,
                         engine_override,
+                        workdir,
                     )
                 else:
                     await scheduler.enqueue_resume(
-                        chat_id, user_msg_id, text, resume_token
+                        chat_id, user_msg_id, text, resume_token, workdir
                     )
     finally:
         await cfg.exec_cfg.transport.close()
